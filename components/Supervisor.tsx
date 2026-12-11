@@ -42,6 +42,16 @@ import {
 const CLINIC_NAME = 'Golden Serenity'
 const CLINIC_LOGO = '/android-chrome-192x192.png'
 
+/**
+ * Sensitive fields that stay visible on the Shift review screen but are
+ * left OUT of the exported PDF. Flip any of these to true/false.
+ */
+const HIDE_ON_EXPORT = {
+  dob: true,
+  medicaidNumber: true,
+  diagnosis: false,
+}
+
 function formatEntryStamp(entry: Entry) {
   const dateLabel = new Date(entry.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
   const timeLabel = entry.timeframe || entry.time
@@ -453,10 +463,12 @@ function ShiftDetail({
           <div key={patient.id}>
             <span className="metric-label">Patient</span>
             <strong>{patient.name}</strong>
-            <p>
-              DOB: {patient.dob || '—'} · Medicaid #: {patient.medicaidNumber || '—'}
+            <p className={HIDE_ON_EXPORT.dob && HIDE_ON_EXPORT.medicaidNumber ? 'no-print' : undefined}>
+              <span className={HIDE_ON_EXPORT.dob ? 'no-print' : undefined}>DOB: {patient.dob || '—'}</span>
+              <span className={HIDE_ON_EXPORT.dob || HIDE_ON_EXPORT.medicaidNumber ? 'no-print' : undefined}> · </span>
+              <span className={HIDE_ON_EXPORT.medicaidNumber ? 'no-print' : undefined}>Medicaid #: {patient.medicaidNumber || '—'}</span>
             </p>
-            <p>
+            <p className={HIDE_ON_EXPORT.diagnosis ? 'no-print' : undefined}>
               Diagnosis:{' '}
               {patient.diagnoses?.length
                 ? patient.diagnoses.map((d) => (d.description ? `${d.name} (${d.description})` : d.name)).join('; ')
