@@ -39,7 +39,7 @@ import {
   updatePatient as updatePatientMutation,
 } from '@/lib/supabase/data'
 
-const CLINIC_NAME = 'Golden Serenity'
+const CLINIC_NAME = 'Golden Serenity Home Care'
 const CLINIC_LOGO = '/android-chrome-192x192.png'
 
 /**
