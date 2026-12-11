@@ -39,10 +39,32 @@ import {
   updatePatient as updatePatientMutation,
 } from '@/lib/supabase/data'
 
+const CLINIC_NAME = 'Golden Serenity'
+const CLINIC_LOGO = '/android-chrome-192x192.png'
+
 function formatEntryStamp(entry: Entry) {
   const dateLabel = new Date(entry.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
   const timeLabel = entry.timeframe || entry.time
   return `${dateLabel} · ${timeLabel}`
+}
+
+/**
+ * Browsers use document.title as the default filename in the "Save as PDF"
+ * dialog, so we set it right before printing and restore it afterwards.
+ * Result: "Jane Doe - Shift Report - Dec 11 2026"
+ */
+function exportShiftPdf(patientNames: string, shiftDate: string) {
+  const originalTitle = document.title
+  const safeNames = patientNames.replace(/[\\/:*?"<>|]/g, '').trim() || 'Patient'
+  const safeDate = shiftDate.replace(/[\\/:*?"<>|,]/g, '').trim()
+  document.title = `${safeNames} - Shift Report${safeDate ? ` - ${safeDate}` : ''}`
+
+  const restore = () => {
+    document.title = originalTitle
+    window.removeEventListener('afterprint', restore)
+  }
+  window.addEventListener('afterprint', restore)
+  window.print()
 }
 
 type SupervisorTab = 'queue' | 'hours' | 'activity' | 'team' | 'patients'
@@ -381,9 +403,29 @@ function ShiftDetail({
   const [comment, setComment] = useState('')
   const shiftPatients = shift.patientIds.map((id) => patients.find((p) => p.id === id)).filter(Boolean) as Patient[]
   const patientNames = shiftPatients.map((p) => p.name).join(', ')
+  // e.g. "Dec 11 2026" — used in the PDF filename
+  const shiftDateForFile = new Date(shift.startedAt)
+    .toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+    .replace(',', '')
 
   return (
     <div id="print-shift-report">
+      {/* Print-only letterhead (hidden on screen, shown in PDF export) */}
+      <div className="print-only print-letterhead">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={CLINIC_LOGO} alt={`${CLINIC_NAME} logo`} className="print-logo" />
+        <div>
+          <h1 className="print-clinic-name">{CLINIC_NAME}</h1>
+          <p className="print-doc-title">Shift Report</p>
+        </div>
+      </div>
+
+      {/* Print-only footer: repeats on every printed page */}
+      <div className="print-only print-footer">
+        <strong>{CLINIC_NAME}</strong> · Confidential: contains protected health information (PHI). Intended only for authorized
+        personnel. Do not copy, share or distribute without permission.
+      </div>
+
       <div className="review-header">
         <div className="avatar">{initials(shift.nurseName)}</div>
         <div>
@@ -484,7 +526,7 @@ function ShiftDetail({
             <strong>Approved</strong>
             <p>Reviewed {shift.reviewedAt ? new Date(shift.reviewedAt).toLocaleString() : ''} by {shift.reviewedBy}</p>
           </div>
-          <button className="secondary-button no-print" onClick={() => window.print()}>
+          <button className="secondary-button no-print" onClick={() => exportShiftPdf(patientNames, shiftDateForFile)}>
             Export PDF
           </button>
         </div>

@@ -191,10 +191,66 @@ textarea:hover:not(:disabled) {
   button { transition: background-color 160ms ease, border-color 160ms ease, transform 160ms ease; }
 }
 
+/* ---- PDF export template: print-only letterhead + confidentiality footer ---- */
+.print-only { display: none; }
+
 @media print {
+  @page { margin: 16mm 14mm 22mm; }
+
   header, nav, .no-print { display: none !important; }
   body { background: white; }
   .page-shell { padding-bottom: 0; }
+  .content-area { padding: 0; max-width: none; }
+
+  /* Keep colors (badges, incident panel, teal rule) in the saved PDF */
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+
+  .print-only { display: block; }
+
+  .print-letterhead {
+    display: flex !important;
+    align-items: center;
+    gap: 16px;
+    padding-bottom: 14px;
+    margin-bottom: 22px;
+    border-bottom: 3px solid var(--primary);
+  }
+  .print-logo { width: 68px; height: 68px; border-radius: 14px; flex: 0 0 auto; }
+  .print-clinic-name {
+    font-family: 'Libre Baskerville', serif;
+    font-size: 32px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.1;
+    margin: 0;
+    color: var(--navy);
+  }
+  .print-doc-title {
+    margin: 5px 0 0;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted-foreground);
+  }
+
+  /* position: fixed repeats the footer on every printed page */
+  .print-footer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding-top: 6px;
+    border-top: 1px solid var(--border);
+    font-size: 9px;
+    line-height: 1.4;
+    text-align: center;
+    color: var(--muted-foreground);
+  }
+  .print-footer strong { color: var(--navy); }
+
+  /* keep timeline entries from splitting across pages */
+  .timeline-item, .id-block, .section-block > p { break-inside: avoid; }
 }
 
 @media (max-width: 700px) { .header-inner { height: 78px; padding: 0 18px; } }
