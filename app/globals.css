@@ -251,6 +251,10 @@ textarea:hover:not(:disabled) {
 
   /* keep timeline entries from splitting across pages */
   .timeline-item, .id-block, .section-block > p { break-inside: avoid; }
+
+  /* Combined patient export: each shift report starts on a new page */
+  .print-shift-title { font-size: 22px; margin: 2px 0 4px; }
+  .print-shift + .print-shift { break-before: page; page-break-before: always; }
 }
 
 @media (max-width: 700px) { .header-inner { height: 78px; padding: 0 18px; } }

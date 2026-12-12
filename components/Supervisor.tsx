@@ -39,7 +39,7 @@ import {
   updatePatient as updatePatientMutation,
 } from '@/lib/supabase/data'
 
-const CLINIC_NAME = 'Golden Serenity Home Care'
+const CLINIC_NAME = 'Golden Serenity'
 const CLINIC_LOGO = '/android-chrome-192x192.png'
 
 /**
@@ -58,16 +58,18 @@ function formatEntryStamp(entry: Entry) {
   return `${dateLabel} · ${timeLabel}`
 }
 
+// e.g. "Dec 11 2026" — used in PDF filenames
+function formatFileDate(iso: string) {
+  return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }).replace(',', '')
+}
+
 /**
  * Browsers use document.title as the default filename in the "Save as PDF"
  * dialog, so we set it right before printing and restore it afterwards.
- * Result: "Jane Doe - Shift Report - Dec 11 2026"
  */
-function exportShiftPdf(patientNames: string, shiftDate: string) {
+function printWithTitle(title: string) {
   const originalTitle = document.title
-  const safeNames = patientNames.replace(/[\\/:*?"<>|]/g, '').trim() || 'Patient'
-  const safeDate = shiftDate.replace(/[\\/:*?"<>|,]/g, '').trim()
-  document.title = `${safeNames} - Shift Report${safeDate ? ` - ${safeDate}` : ''}`
+  document.title = title.replace(/[\\/:*?"<>|]/g, '').trim() || 'Shift Report'
 
   const restore = () => {
     document.title = originalTitle
@@ -75,6 +77,11 @@ function exportShiftPdf(patientNames: string, shiftDate: string) {
   }
   window.addEventListener('afterprint', restore)
   window.print()
+}
+
+// Single report. Result: "Jane Doe - Shift Report - Dec 11 2026"
+function exportShiftPdf(patientNames: string, shiftDate: string) {
+  printWithTitle(`${patientNames || 'Patient'} - Shift Report${shiftDate ? ` - ${shiftDate}` : ''}`)
 }
 
 type SupervisorTab = 'queue' | 'hours' | 'activity' | 'team' | 'patients'
@@ -112,6 +119,7 @@ export function SupervisorApp({
   const [selectedShiftId, setSelectedShiftId] = useState<string | null>(null)
   const [confirmingLogout, setConfirmingLogout] = useState(false)
   const [error, setError] = useState('')
+  const [reportsPatientId, setReportsPatientId] = useState<string | null>(null)
 
   const submittedShifts = shifts.filter((shift) => shift.status !== 'in_progress')
   const selectedShift = shifts.find((shift) => shift.id === selectedShiftId) || null
@@ -251,12 +259,26 @@ export function SupervisorApp({
     }
   }
 
+  const reportsPatient = patients.find((p) => p.id === reportsPatientId) || null
+
+  // Switching tabs always leaves the per-patient reports view
+  function handleNavigate(next: SupervisorTab) {
+    setReportsPatientId(null)
+    setTab(next)
+  }
+
   return (
     <div className="page-shell">
       <Header
-        title={selectedShift ? 'Shift review' : tab === 'queue' ? 'Review queue' : tab === 'hours' ? 'Staff hours' : tab === 'activity' ? 'Activity log' : tab === 'team' ? 'Nurses' : 'Patients'}
+        title={selectedShift ? 'Shift review' : tab === 'queue' ? 'Review queue' : tab === 'hours' ? 'Staff hours' : tab === 'activity' ? 'Activity log' : tab === 'team' ? 'Nurses' : reportsPatient ? 'Patient reports' : 'Patients'}
         eyebrow="Supervisor portal"
-        onBack={selectedShift ? () => setSelectedShiftId(null) : undefined}
+        onBack={
+          selectedShift
+            ? () => setSelectedShiftId(null)
+            : tab === 'patients' && reportsPatient
+              ? () => setReportsPatientId(null)
+              : undefined
+        }
       />
       <main className="content-area">
         {error && (
@@ -285,11 +307,19 @@ export function SupervisorApp({
             onAssign={handleAssignPatients}
             onToggleActive={handleToggleActive}
           />
+        ) : reportsPatient ? (
+          <PatientReports patient={reportsPatient} shifts={shifts} onOpenShift={setSelectedShiftId} />
         ) : (
-          <PatientsPanel patients={patients} onAdd={handleAddPatient} onUpdate={handleUpdatePatient} onRemove={handleRemovePatient} />
+          <PatientsPanel
+            patients={patients}
+            onAdd={handleAddPatient}
+            onUpdate={handleUpdatePatient}
+            onRemove={handleRemovePatient}
+            onOpenReports={setReportsPatientId}
+          />
         )}
       </main>
-      {!selectedShift && <SupervisorBottomNav tab={tab} onNavigate={setTab} onLogout={() => setConfirmingLogout(true)} />}
+      {!selectedShift && <SupervisorBottomNav tab={tab} onNavigate={handleNavigate} onLogout={() => setConfirmingLogout(true)} />}
 
       {confirmingLogout && (
         <ConfirmModal
@@ -310,7 +340,7 @@ export function SupervisorApp({
 /* ---------------------------------------------------------------------- */
 
 function ReviewQueue({
-  shifts,
+  shifts: allShifts,
   patients,
   filter,
   setFilter,
@@ -322,6 +352,9 @@ function ReviewQueue({
   setFilter: (filter: QueueFilter) => void
   onOpen: (id: string) => void
 }) {
+  const [patientFilter, setPatientFilter] = useState('')
+  const shifts = patientFilter ? allShifts.filter((s) => s.patientIds.includes(patientFilter)) : allShifts
+
   const list = shifts
     .filter((shift) => (filter === 'incidents' ? shift.incident : filter === 'pending' ? shift.status === 'submitted' : true))
     .sort((a, b) => {
@@ -352,6 +385,18 @@ function ReviewQueue({
           <strong>{shifts.filter((s) => s.status === 'approved').length}</strong>
         </div>
       </div>
+
+      <label className="field-label">
+        Patient
+        <select value={patientFilter} onChange={(event) => setPatientFilter(event.target.value)}>
+          <option value="">All patients</option>
+          {patients.map((patient) => (
+            <option key={patient.id} value={patient.id}>
+              {patient.name}
+            </option>
+          ))}
+        </select>
+      </label>
 
       <div className="filter-bar">
         <button className={`filter-chip ${filter === 'all' ? 'active' : ''}`} onClick={() => setFilter('all')}>
@@ -1049,11 +1094,13 @@ function PatientsPanel({
   onAdd,
   onUpdate,
   onRemove,
+  onOpenReports,
 }: {
   patients: Patient[]
   onAdd: (name: string, room: string, dob: string, medicaidNumber: string, diagnoses: { name: string; description?: string }[]) => void
   onUpdate: (id: string, name: string, room: string, dob: string, medicaidNumber: string, diagnoses: { name: string; description?: string }[]) => void
   onRemove: (id: string) => void
+  onOpenReports: (id: string) => void
 }) {
   const [showAdd, setShowAdd] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -1069,7 +1116,7 @@ function PatientsPanel({
 
       <div className="patient-results" style={{ marginTop: 20 }}>
         {patients.map((patient) => (
-          <div className="patient-result" key={patient.id}>
+          <div className="patient-result" key={patient.id} style={{ flexWrap: 'wrap' }}>
             <div className="patient-photo">{initials(patient.name)}</div>
             <div>
               <strong>{patient.name}</strong>
@@ -1079,6 +1126,9 @@ function PatientsPanel({
               </small>
               <small>{patient.diagnoses?.length ? patient.diagnoses.map((d) => d.name).join(', ') : 'No diagnosis on file'}</small>
             </div>
+            <button className="primary-button" onClick={() => onOpenReports(patient.id)}>
+              <FileText /> Reports
+            </button>
             <button className="secondary-button" onClick={() => setEditingId(patient.id)}>
               Edit
             </button>
@@ -1131,6 +1181,251 @@ function PatientsPanel({
         />
       )}
     </>
+  )
+}
+
+/* ---------------------------------------------------------------------- */
+/* Per-patient reports: browse every approved shift, export as ONE PDF    */
+/* ---------------------------------------------------------------------- */
+
+function PatientReports({
+  patient,
+  shifts,
+  onOpenShift,
+}: {
+  patient: Patient
+  shifts: Shift[]
+  onOpenShift: (id: string) => void
+}) {
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+
+  const patientShifts = shifts.filter((s) => s.patientIds.includes(patient.id))
+  const awaitingCount = patientShifts.filter((s) => s.status === 'submitted' || s.status === 'rejected').length
+
+  const fromTime = from ? new Date(`${from}T00:00:00`).getTime() : -Infinity
+  const toTime = to ? new Date(`${to}T23:59:59.999`).getTime() : Infinity
+
+  // Approved only, optional date range, oldest -> newest (the order used in the PDF)
+  const included = patientShifts
+    .filter((s) => s.status === 'approved')
+    .filter((s) => {
+      const t = new Date(s.startedAt).getTime()
+      return t >= fromTime && t <= toTime
+    })
+    .sort((a, b) => new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime())
+  const newestFirst = [...included].reverse()
+
+  const firstLabel = included.length ? formatFileDate(included[0].startedAt) : ''
+  const lastLabel = included.length ? formatFileDate(included[included.length - 1].startedAt) : ''
+  const rangeLabel = firstLabel === lastLabel ? firstLabel : `${firstLabel} to ${lastLabel}`
+
+  function handleExportAll() {
+    if (!included.length) return
+    printWithTitle(`${patient.name} - Shift Reports - ${rangeLabel}`)
+  }
+
+  return (
+    <>
+      <div className="no-print">
+        <div className="patient-banner">
+          <div className="patient-photo">{initials(patient.name)}</div>
+          <div>
+            <p className="eyebrow">Patient</p>
+            <h2>{patient.name}</h2>
+            <p>{patient.room}</p>
+          </div>
+        </div>
+
+        <section className="section-block" style={{ marginTop: 24 }}>
+          <div className="section-heading">
+            <h3>Date range</h3>
+            {(from || to) && (
+              <button
+                className="text-button"
+                onClick={() => {
+                  setFrom('')
+                  setTo('')
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <div className="form-row">
+            <label>
+              From
+              <input type="date" value={from} onChange={(event) => setFrom(event.target.value)} />
+            </label>
+            <label>
+              To
+              <input type="date" value={to} onChange={(event) => setTo(event.target.value)} />
+            </label>
+          </div>
+          <p className="helper-text" style={{ textAlign: 'left' }}>
+            Leave both empty to include every approved report.
+          </p>
+        </section>
+
+        <button className="primary-button wide" disabled={!included.length} onClick={handleExportAll}>
+          <FileText /> Export {included.length} approved report{included.length === 1 ? '' : 's'} as one PDF
+        </button>
+        {awaitingCount > 0 && (
+          <p className="helper-text" style={{ textAlign: 'left' }}>
+            {awaitingCount} shift{awaitingCount === 1 ? ' is' : 's are'} still awaiting review or correction and won&apos;t be included.
+          </p>
+        )}
+
+        <section className="section-block">
+          <div className="section-heading">
+            <h3>Approved reports</h3>
+            <span className="muted">{included.length} shown</span>
+          </div>
+          {newestFirst.length ? (
+            <div className="review-list">
+              {newestFirst.map((shift) => (
+                <button key={shift.id} className="review-card" onClick={() => onOpenShift(shift.id)}>
+                  <div className="review-card-top">
+                    <div className="avatar small">{initials(shift.nurseName)}</div>
+                    <div>
+                      <strong>
+                        {new Date(shift.startedAt).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}
+                      </strong>
+                      <p>{shift.nurseName}</p>
+                    </div>
+                    {shift.incident ? <span className="status-badge red">Incident</span> : <span className="status-badge green">Approved</span>}
+                  </div>
+                  <div className="review-card-bottom">
+                    <span>Reviewed {shift.reviewedAt ? new Date(shift.reviewedAt).toLocaleString() : ''}</span>
+                    <ChevronRight />
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-state">
+              <FileText />
+              <strong>No approved reports</strong>
+              <p>{from || to ? 'Nothing approved in this date range.' : 'Approved shift reports for this patient will appear here.'}</p>
+            </div>
+          )}
+        </section>
+      </div>
+
+      <PatientReportBundle patient={patient} shifts={included} rangeLabel={rangeLabel} />
+    </>
+  )
+}
+
+// Print-only. Hidden on screen; this is the single PDF that gets exported.
+function PatientReportBundle({ patient, shifts, rangeLabel }: { patient: Patient; shifts: Shift[]; rangeLabel: string }) {
+  return (
+    <div className="print-only print-bundle">
+      <div className="print-footer">
+        <strong>{CLINIC_NAME}</strong> · Confidential: contains protected health information (PHI). Intended only for authorized
+        personnel. Do not copy, share or distribute without permission.
+      </div>
+
+      <div className="print-letterhead">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={CLINIC_LOGO} alt={`${CLINIC_NAME} logo`} className="print-logo" />
+        <div>
+          <h1 className="print-clinic-name">{CLINIC_NAME}</h1>
+          <p className="print-doc-title">Shift Reports</p>
+        </div>
+      </div>
+
+      <section className="id-block">
+        <div>
+          <span className="metric-label">Patient</span>
+          <strong>{patient.name}</strong>
+          {!HIDE_ON_EXPORT.dob && <p>DOB: {patient.dob || '—'}</p>}
+          {!HIDE_ON_EXPORT.medicaidNumber && <p>Medicaid #: {patient.medicaidNumber || '—'}</p>}
+          {!HIDE_ON_EXPORT.diagnosis && (
+            <p>
+              Diagnosis:{' '}
+              {patient.diagnoses?.length
+                ? patient.diagnoses.map((d) => (d.description ? `${d.name} (${d.description})` : d.name)).join('; ')
+                : '—'}
+            </p>
+          )}
+        </div>
+        <div>
+          <span className="metric-label">Period covered</span>
+          <strong>{rangeLabel}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Approved reports included</span>
+          <strong>{shifts.length}</strong>
+        </div>
+      </section>
+
+      {shifts.map((shift) => (
+        <section className="print-shift" key={shift.id}>
+          <p className="eyebrow">Shift report</p>
+          <h2 className="print-shift-title">
+            {new Date(shift.startedAt).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}
+          </h2>
+          <p>Nurse: {shift.nurseName}</p>
+
+          {shift.incident && (
+            <div className="incident-panel" style={{ marginTop: 14 }}>
+              <div className="incident-title">
+                <AlertTriangle />
+                <h3>Incident flagged</h3>
+              </div>
+              <p>This shift includes an incident report.</p>
+            </div>
+          )}
+
+          <section className="section-block">
+            <h3>Care timeline</h3>
+            <div className="timeline-list" style={{ marginTop: 14 }}>
+              {shift.entries.map((entry) => (
+                <DetailEntry key={entry.id} entry={entry} />
+              ))}
+              {!shift.entries.length && <p>No entries recorded.</p>}
+            </div>
+          </section>
+
+          {shift.summary && (
+            <section className="section-block">
+              <h3>Summary of care</h3>
+              <p>{shift.summary}</p>
+            </section>
+          )}
+          {shift.observations && (
+            <section className="section-block">
+              <h3>Clinical observations</h3>
+              <p>{shift.observations}</p>
+            </section>
+          )}
+          {shift.recommendations && (
+            <section className="section-block">
+              <h3>Recommendations</h3>
+              <p>{shift.recommendations}</p>
+            </section>
+          )}
+          {shift.followUp && (
+            <div className="alert-callout" style={{ marginTop: 18 }}>
+              <AlertTriangle />
+              <div>
+                <strong>Nurse flagged this shift as needing follow-up.</strong>
+              </div>
+            </div>
+          )}
+          {shift.signature && (
+            <section className="section-block">
+              <h3>Signed by</h3>
+              <p>{shift.signature}</p>
+            </section>
+          )}
+          <p style={{ marginTop: 18 }}>
+            Approved {shift.reviewedAt ? new Date(shift.reviewedAt).toLocaleString() : ''} by {shift.reviewedBy}
+          </p>
+        </section>
+      ))}
+    </div>
   )
 }
 
