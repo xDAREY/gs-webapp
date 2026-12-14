@@ -18,7 +18,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import type { AuditAction, AuditEvent, Entry, NurseAccount, Patient, Shift } from '@/lib/types'
-import { generateTempPin, initials } from '@/lib/storage'
+import { formatClockLabel, generateTempPin, initials } from '@/lib/storage'
 import { Header, SupervisorBottomNav } from './Shared'
 import { Activity, Thermometer } from 'lucide-react'
 import { ConfirmModal } from './Nurse'
@@ -39,49 +39,10 @@ import {
   updatePatient as updatePatientMutation,
 } from '@/lib/supabase/data'
 
-const CLINIC_NAME = 'Golden Serenity'
-const CLINIC_LOGO = '/android-chrome-192x192.png'
-
-/**
- * Sensitive fields that stay visible on the Shift review screen but are
- * left OUT of the exported PDF. Flip any of these to true/false.
- */
-const HIDE_ON_EXPORT = {
-  dob: true,
-  medicaidNumber: true,
-  diagnosis: false,
-}
-
 function formatEntryStamp(entry: Entry) {
   const dateLabel = new Date(entry.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-  const timeLabel = entry.timeframe || entry.time
+  const timeLabel = formatClockLabel(entry.timeframe || entry.time)
   return `${dateLabel} · ${timeLabel}`
-}
-
-// e.g. "Dec 11 2026" — used in PDF filenames
-function formatFileDate(iso: string) {
-  return new Date(iso).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }).replace(',', '')
-}
-
-/**
- * Browsers use document.title as the default filename in the "Save as PDF"
- * dialog, so we set it right before printing and restore it afterwards.
- */
-function printWithTitle(title: string) {
-  const originalTitle = document.title
-  document.title = title.replace(/[\\/:*?"<>|]/g, '').trim() || 'Shift Report'
-
-  const restore = () => {
-    document.title = originalTitle
-    window.removeEventListener('afterprint', restore)
-  }
-  window.addEventListener('afterprint', restore)
-  window.print()
-}
-
-// Single report. Result: "Jane Doe - Shift Report - Dec 11 2026"
-function exportShiftPdf(patientNames: string, shiftDate: string) {
-  printWithTitle(`${patientNames || 'Patient'} - Shift Report${shiftDate ? ` - ${shiftDate}` : ''}`)
 }
 
 type SupervisorTab = 'queue' | 'hours' | 'activity' | 'team' | 'patients'
@@ -458,29 +419,27 @@ function ShiftDetail({
   const [comment, setComment] = useState('')
   const shiftPatients = shift.patientIds.map((id) => patients.find((p) => p.id === id)).filter(Boolean) as Patient[]
   const patientNames = shiftPatients.map((p) => p.name).join(', ')
-  // e.g. "Dec 11 2026" — used in the PDF filename
-  const shiftDateForFile = new Date(shift.startedAt)
-    .toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
-    .replace(',', '')
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
+
+  async function handleExport() {
+    const patient = shiftPatients[0]
+    if (!patient) return
+    setExporting(true)
+    setExportError('')
+    try {
+      // Loaded on demand so the PDF library only downloads when someone exports
+      const { exportSingleReport } = await import('@/lib/pdf/reports')
+      await exportSingleReport(shift, patient)
+    } catch {
+      setExportError('Could not create the PDF. Please try again.')
+    } finally {
+      setExporting(false)
+    }
+  }
 
   return (
     <div id="print-shift-report">
-      {/* Print-only letterhead (hidden on screen, shown in PDF export) */}
-      <div className="print-only print-letterhead">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={CLINIC_LOGO} alt={`${CLINIC_NAME} logo`} className="print-logo" />
-        <div>
-          <h1 className="print-clinic-name">{CLINIC_NAME}</h1>
-          <p className="print-doc-title">Shift Report</p>
-        </div>
-      </div>
-
-      {/* Print-only footer: repeats on every printed page */}
-      <div className="print-only print-footer">
-        <strong>{CLINIC_NAME}</strong> · Confidential: contains protected health information (PHI). Intended only for authorized
-        personnel. Do not copy, share or distribute without permission.
-      </div>
-
       <div className="review-header">
         <div className="avatar">{initials(shift.nurseName)}</div>
         <div>
@@ -508,12 +467,10 @@ function ShiftDetail({
           <div key={patient.id}>
             <span className="metric-label">Patient</span>
             <strong>{patient.name}</strong>
-            <p className={HIDE_ON_EXPORT.dob && HIDE_ON_EXPORT.medicaidNumber ? 'no-print' : undefined}>
-              <span className={HIDE_ON_EXPORT.dob ? 'no-print' : undefined}>DOB: {patient.dob || '—'}</span>
-              <span className={HIDE_ON_EXPORT.dob || HIDE_ON_EXPORT.medicaidNumber ? 'no-print' : undefined}> · </span>
-              <span className={HIDE_ON_EXPORT.medicaidNumber ? 'no-print' : undefined}>Medicaid #: {patient.medicaidNumber || '—'}</span>
+            <p>
+              DOB: {patient.dob || '—'} · Medicaid #: {patient.medicaidNumber || '—'}
             </p>
-            <p className={HIDE_ON_EXPORT.diagnosis ? 'no-print' : undefined}>
+            <p>
               Diagnosis:{' '}
               {patient.diagnoses?.length
                 ? patient.diagnoses.map((d) => (d.description ? `${d.name} (${d.description})` : d.name)).join('; ')
@@ -582,9 +539,10 @@ function ShiftDetail({
           <div>
             <strong>Approved</strong>
             <p>Reviewed {shift.reviewedAt ? new Date(shift.reviewedAt).toLocaleString() : ''} by {shift.reviewedBy}</p>
+            {exportError && <p className="red-text">{exportError}</p>}
           </div>
-          <button className="secondary-button no-print" onClick={() => exportShiftPdf(patientNames, shiftDateForFile)}>
-            Export PDF
+          <button className="secondary-button no-print" disabled={exporting} onClick={handleExport}>
+            {exporting ? 'Preparing…' : 'Export PDF'}
           </button>
         </div>
       ) : shift.status === 'rejected' ? (
@@ -656,7 +614,7 @@ function DetailEntry({ entry }: { entry: Entry }) {
           <p className="muted-meta">
             {entry.route ? `Route: ${entry.route}` : ''}
             {entry.route && entry.administeredAt ? ' · ' : ''}
-            {entry.administeredAt ? `Given at ${entry.administeredAt}` : ''}
+            {entry.administeredAt ? `Given at ${formatClockLabel(entry.administeredAt)}` : ''}
           </p>
         )}
         <p>{entry.detail}</p>
@@ -1185,8 +1143,10 @@ function PatientsPanel({
 }
 
 /* ---------------------------------------------------------------------- */
-/* Per-patient reports: browse every approved shift, export as ONE PDF    */
+/* Per-patient reports: browse approved shifts and export them            */
 /* ---------------------------------------------------------------------- */
+
+type ExportFormat = 'single-pdf' | 'zip'
 
 function PatientReports({
   patient,
@@ -1199,6 +1159,9 @@ function PatientReports({
 }) {
   const [from, setFrom] = useState('')
   const [to, setTo] = useState('')
+  const [format, setFormat] = useState<ExportFormat>('single-pdf')
+  const [busyKey, setBusyKey] = useState<string | null>(null) // 'all' or a shift id
+  const [exportError, setExportError] = useState('')
 
   const patientShifts = shifts.filter((s) => s.patientIds.includes(patient.id))
   const awaitingCount = patientShifts.filter((s) => s.status === 'submitted' || s.status === 'rejected').length
@@ -1206,7 +1169,7 @@ function PatientReports({
   const fromTime = from ? new Date(`${from}T00:00:00`).getTime() : -Infinity
   const toTime = to ? new Date(`${to}T23:59:59.999`).getTime() : Infinity
 
-  // Approved only, optional date range, oldest -> newest (the order used in the PDF)
+  // Approved only, within the optional date range, oldest -> newest
   const included = patientShifts
     .filter((s) => s.status === 'approved')
     .filter((s) => {
@@ -1216,75 +1179,118 @@ function PatientReports({
     .sort((a, b) => new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime())
   const newestFirst = [...included].reverse()
 
-  const firstLabel = included.length ? formatFileDate(included[0].startedAt) : ''
-  const lastLabel = included.length ? formatFileDate(included[included.length - 1].startedAt) : ''
-  const rangeLabel = firstLabel === lastLabel ? firstLabel : `${firstLabel} to ${lastLabel}`
-
-  function handleExportAll() {
-    if (!included.length) return
-    printWithTitle(`${patient.name} - Shift Reports - ${rangeLabel}`)
+  async function runExport(key: string, task: (pdfTools: typeof import('@/lib/pdf/reports')) => Promise<void>) {
+    setBusyKey(key)
+    setExportError('')
+    try {
+      // Loaded on demand so the PDF library only downloads when someone exports
+      const pdfTools = await import('@/lib/pdf/reports')
+      await task(pdfTools)
+    } catch {
+      setExportError('Could not create the PDF. Please try again.')
+    } finally {
+      setBusyKey(null)
+    }
   }
+
+  const exportAll = () =>
+    runExport('all', (tools) => (format === 'zip' ? tools.exportReportsZip(patient, included) : tools.exportCombinedReport(patient, included)))
+  const exportOne = (shift: Shift) => runExport(shift.id, (tools) => tools.exportSingleReport(shift, patient))
+
+  const count = included.length
+  const allLabel =
+    busyKey === 'all'
+      ? 'Preparing…'
+      : `Export ${count} report${count === 1 ? '' : 's'} ${format === 'zip' ? 'as ZIP (one PDF each)' : 'as one PDF'}`
 
   return (
     <>
-      <div className="no-print">
-        <div className="patient-banner">
-          <div className="patient-photo">{initials(patient.name)}</div>
-          <div>
-            <p className="eyebrow">Patient</p>
-            <h2>{patient.name}</h2>
-            <p>{patient.room}</p>
-          </div>
+      <div className="patient-banner">
+        <div className="patient-photo">{initials(patient.name)}</div>
+        <div>
+          <p className="eyebrow">Patient</p>
+          <h2>{patient.name}</h2>
+          <p>{patient.room}</p>
         </div>
+      </div>
 
-        <section className="section-block" style={{ marginTop: 24 }}>
-          <div className="section-heading">
-            <h3>Date range</h3>
-            {(from || to) && (
-              <button
-                className="text-button"
-                onClick={() => {
-                  setFrom('')
-                  setTo('')
-                }}
-              >
-                Clear
-              </button>
-            )}
-          </div>
-          <div className="form-row">
-            <label>
-              From
-              <input type="date" value={from} onChange={(event) => setFrom(event.target.value)} />
-            </label>
-            <label>
-              To
-              <input type="date" value={to} onChange={(event) => setTo(event.target.value)} />
-            </label>
-          </div>
-          <p className="helper-text" style={{ textAlign: 'left' }}>
-            Leave both empty to include every approved report.
-          </p>
-        </section>
+      <section className="section-block" style={{ marginTop: 24 }}>
+        <div className="section-heading">
+          <h3>Date range</h3>
+          {(from || to) && (
+            <button
+              className="text-button"
+              onClick={() => {
+                setFrom('')
+                setTo('')
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+        <div className="form-row">
+          <label>
+            From
+            <input type="date" value={from} onChange={(event) => setFrom(event.target.value)} />
+          </label>
+          <label>
+            To
+            <input type="date" value={to} onChange={(event) => setTo(event.target.value)} />
+          </label>
+        </div>
+        <p className="helper-text" style={{ textAlign: 'left' }}>
+          Leave both empty to include every approved report.
+        </p>
+      </section>
 
-        <button className="primary-button wide" disabled={!included.length} onClick={handleExportAll}>
-          <FileText /> Export {included.length} approved report{included.length === 1 ? '' : 's'} as one PDF
+      <section className="section-block" style={{ marginTop: 22 }}>
+        <div className="section-heading">
+          <h3>Export format</h3>
+        </div>
+        <div className="choice-row">
+          <button type="button" className={format === 'single-pdf' ? 'selected' : ''} onClick={() => setFormat('single-pdf')}>
+            One PDF file
+          </button>
+          <button type="button" className={format === 'zip' ? 'selected' : ''} onClick={() => setFormat('zip')}>
+            Separate PDFs (.zip)
+          </button>
+        </div>
+        <p className="helper-text" style={{ textAlign: 'left' }}>
+          {format === 'single-pdf'
+            ? 'All reports in one file, each shift starting on a new page.'
+            : 'Each report is its own PDF, bundled together in one ZIP file.'}
+        </p>
+
+        <button className="primary-button wide" disabled={!count || busyKey !== null} onClick={exportAll}>
+          <FileText /> {allLabel}
         </button>
+        {exportError && (
+          <p className="red-text" style={{ marginTop: 10 }}>
+            {exportError}
+          </p>
+        )}
         {awaitingCount > 0 && (
           <p className="helper-text" style={{ textAlign: 'left' }}>
             {awaitingCount} shift{awaitingCount === 1 ? ' is' : 's are'} still awaiting review or correction and won&apos;t be included.
           </p>
         )}
+      </section>
 
-        <section className="section-block">
-          <div className="section-heading">
-            <h3>Approved reports</h3>
-            <span className="muted">{included.length} shown</span>
-          </div>
-          {newestFirst.length ? (
-            <div className="review-list">
-              {newestFirst.map((shift) => (
-                <button key={shift.id} className="review-card" onClick={() => onOpenShift(shift.id)}>
+      <section className="section-block">
+        <div className="section-heading">
+          <h3>Approved reports</h3>
+          <span className="muted">{count} shown</span>
+        </div>
+        {newestFirst.length ? (
+          <div className="review-list">
+            {newestFirst.map((shift) => (
+              <div key={shift.id} className="review-card">
+                <button
+                  type="button"
+                  onClick={() => onOpenShift(shift.id)}
+                  style={{ display: 'block', width: '100%', padding: 0, border: 0, background: 'none', color: 'inherit', textAlign: 'left' }}
+                >
                   <div className="review-card-top">
                     <div className="avatar small">{initials(shift.nurseName)}</div>
                     <div>
@@ -1295,137 +1301,33 @@ function PatientReports({
                     </div>
                     {shift.incident ? <span className="status-badge red">Incident</span> : <span className="status-badge green">Approved</span>}
                   </div>
-                  <div className="review-card-bottom">
-                    <span>Reviewed {shift.reviewedAt ? new Date(shift.reviewedAt).toLocaleString() : ''}</span>
-                    <ChevronRight />
-                  </div>
                 </button>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-state">
-              <FileText />
-              <strong>No approved reports</strong>
-              <p>{from || to ? 'Nothing approved in this date range.' : 'Approved shift reports for this patient will appear here.'}</p>
-            </div>
-          )}
-        </section>
-      </div>
-
-      <PatientReportBundle patient={patient} shifts={included} rangeLabel={rangeLabel} />
-    </>
-  )
-}
-
-// Print-only. Hidden on screen; this is the single PDF that gets exported.
-function PatientReportBundle({ patient, shifts, rangeLabel }: { patient: Patient; shifts: Shift[]; rangeLabel: string }) {
-  return (
-    <div className="print-only print-bundle">
-      <div className="print-footer">
-        <strong>{CLINIC_NAME}</strong> · Confidential: contains protected health information (PHI). Intended only for authorized
-        personnel. Do not copy, share or distribute without permission.
-      </div>
-
-      <div className="print-letterhead">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src={CLINIC_LOGO} alt={`${CLINIC_NAME} logo`} className="print-logo" />
-        <div>
-          <h1 className="print-clinic-name">{CLINIC_NAME}</h1>
-          <p className="print-doc-title">Shift Reports</p>
-        </div>
-      </div>
-
-      <section className="id-block">
-        <div>
-          <span className="metric-label">Patient</span>
-          <strong>{patient.name}</strong>
-          {!HIDE_ON_EXPORT.dob && <p>DOB: {patient.dob || '—'}</p>}
-          {!HIDE_ON_EXPORT.medicaidNumber && <p>Medicaid #: {patient.medicaidNumber || '—'}</p>}
-          {!HIDE_ON_EXPORT.diagnosis && (
-            <p>
-              Diagnosis:{' '}
-              {patient.diagnoses?.length
-                ? patient.diagnoses.map((d) => (d.description ? `${d.name} (${d.description})` : d.name)).join('; ')
-                : '—'}
-            </p>
-          )}
-        </div>
-        <div>
-          <span className="metric-label">Period covered</span>
-          <strong>{rangeLabel}</strong>
-        </div>
-        <div>
-          <span className="metric-label">Approved reports included</span>
-          <strong>{shifts.length}</strong>
-        </div>
+                <div className="review-card-bottom">
+                  <button type="button" className="text-button" onClick={() => onOpenShift(shift.id)}>
+                    View report <ChevronRight />
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    style={{ minHeight: 36, fontSize: 12, padding: '0 12px' }}
+                    disabled={busyKey !== null}
+                    onClick={() => exportOne(shift)}
+                  >
+                    {busyKey === shift.id ? 'Preparing…' : 'Export PDF'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="empty-state">
+            <FileText />
+            <strong>No approved reports</strong>
+            <p>{from || to ? 'Nothing approved in this date range.' : 'Approved shift reports for this patient will appear here.'}</p>
+          </div>
+        )}
       </section>
-
-      {shifts.map((shift) => (
-        <section className="print-shift" key={shift.id}>
-          <p className="eyebrow">Shift report</p>
-          <h2 className="print-shift-title">
-            {new Date(shift.startedAt).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })}
-          </h2>
-          <p>Nurse: {shift.nurseName}</p>
-
-          {shift.incident && (
-            <div className="incident-panel" style={{ marginTop: 14 }}>
-              <div className="incident-title">
-                <AlertTriangle />
-                <h3>Incident flagged</h3>
-              </div>
-              <p>This shift includes an incident report.</p>
-            </div>
-          )}
-
-          <section className="section-block">
-            <h3>Care timeline</h3>
-            <div className="timeline-list" style={{ marginTop: 14 }}>
-              {shift.entries.map((entry) => (
-                <DetailEntry key={entry.id} entry={entry} />
-              ))}
-              {!shift.entries.length && <p>No entries recorded.</p>}
-            </div>
-          </section>
-
-          {shift.summary && (
-            <section className="section-block">
-              <h3>Summary of care</h3>
-              <p>{shift.summary}</p>
-            </section>
-          )}
-          {shift.observations && (
-            <section className="section-block">
-              <h3>Clinical observations</h3>
-              <p>{shift.observations}</p>
-            </section>
-          )}
-          {shift.recommendations && (
-            <section className="section-block">
-              <h3>Recommendations</h3>
-              <p>{shift.recommendations}</p>
-            </section>
-          )}
-          {shift.followUp && (
-            <div className="alert-callout" style={{ marginTop: 18 }}>
-              <AlertTriangle />
-              <div>
-                <strong>Nurse flagged this shift as needing follow-up.</strong>
-              </div>
-            </div>
-          )}
-          {shift.signature && (
-            <section className="section-block">
-              <h3>Signed by</h3>
-              <p>{shift.signature}</p>
-            </section>
-          )}
-          <p style={{ marginTop: 18 }}>
-            Approved {shift.reviewedAt ? new Date(shift.reviewedAt).toLocaleString() : ''} by {shift.reviewedBy}
-          </p>
-        </section>
-      ))}
-    </div>
+    </>
   )
 }
 

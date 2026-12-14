@@ -49,8 +49,39 @@ export function initials(name: string) {
   )
 }
 
+/**
+ * Current time as text, ALWAYS 12-hour ("3:08 PM").
+ *
+ * This used to call toLocaleTimeString([]) with no locale, so it followed the
+ * device's language settings: a phone set to a 24-hour locale saved "15:08"
+ * while other devices saved "3:08 PM". The text is stored with the entry, so
+ * both formats ended up mixed together in the same report.
+ */
 export function nowTime() {
-  return new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+  return formatClockLabel(new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }))
+}
+
+/**
+ * Normalizes any clock time(s) inside a string to 12-hour "h:mm AM/PM".
+ *   "15:08"                -> "3:08 PM"
+ *   "3:08 PM"              -> "3:08 PM"
+ *   "16:05 – 17:05"        -> "4:05 PM – 5:05 PM"
+ *   "4:05 PM – 5:05 PM"    -> unchanged
+ * Safe to call on old and new data, so existing entries that were saved in
+ * 24-hour format display correctly without touching the database.
+ */
+export function formatClockLabel(value?: string | null) {
+  if (!value) return ''
+  return value
+    .replace(/[\u202f\u00a0]/g, ' ') // some browsers put a narrow no-break space before AM/PM
+    .replace(/\b(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*([AaPp])\.?[Mm]\.?)?/g, (match, h: string, m: string, p?: string) => {
+      const hour = Number(h)
+      if (p) return `${hour}:${m} ${p.toUpperCase()}M`
+      if (hour > 23) return match
+      const suffix = hour >= 12 ? 'PM' : 'AM'
+      const displayHour = ((hour + 11) % 12) + 1
+      return `${displayHour}:${m} ${suffix}`
+    })
 }
 
 export function newId() {
