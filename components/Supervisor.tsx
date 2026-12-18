@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -19,6 +19,7 @@ import {
 } from 'lucide-react'
 import type { AuditAction, AuditEvent, Entry, NurseAccount, Patient, Shift } from '@/lib/types'
 import { formatClockLabel, generateTempPin, initials } from '@/lib/storage'
+import type { PdfExportResult } from '@/lib/pdf/reports' // type only: the PDF library itself loads on demand
 import { Header, SupervisorBottomNav } from './Shared'
 import { Activity, Thermometer } from 'lucide-react'
 import { ConfirmModal } from './Nurse'
@@ -43,6 +44,13 @@ function formatEntryStamp(entry: Entry) {
   const dateLabel = new Date(entry.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
   const timeLabel = formatClockLabel(entry.timeframe || entry.time)
   return `${dateLabel} · ${timeLabel}`
+}
+
+// Logs the real error to the browser console and shows a short reason in the UI
+function exportErrorMessage(err: unknown) {
+  console.error('PDF export failed:', err)
+  const detail = err instanceof Error ? err.message : ''
+  return `Could not create the PDF${detail ? ` (${detail.slice(0, 160)})` : ''}. Please try again.`
 }
 
 type SupervisorTab = 'queue' | 'hours' | 'activity' | 'team' | 'patients'
@@ -421,6 +429,7 @@ function ShiftDetail({
   const patientNames = shiftPatients.map((p) => p.name).join(', ')
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
+  const [preview, setPreview] = useState<PdfExportResult | null>(null)
 
   async function handleExport() {
     const patient = shiftPatients[0]
@@ -429,10 +438,10 @@ function ShiftDetail({
     setExportError('')
     try {
       // Loaded on demand so the PDF library only downloads when someone exports
-      const { exportSingleReport } = await import('@/lib/pdf/reports')
-      await exportSingleReport(shift, patient)
-    } catch {
-      setExportError('Could not create the PDF. Please try again.')
+      const { buildSingleReport } = await import('@/lib/pdf/reports')
+      setPreview(await buildSingleReport(shift, patient))
+    } catch (err) {
+      setExportError(exportErrorMessage(err))
     } finally {
       setExporting(false)
     }
@@ -576,6 +585,7 @@ function ShiftDetail({
           </p>
         </section>
       )}
+      <PdfPreviewModal result={preview} onClose={() => setPreview(null)} />
     </div>
   )
 }
@@ -1162,6 +1172,7 @@ function PatientReports({
   const [format, setFormat] = useState<ExportFormat>('single-pdf')
   const [busyKey, setBusyKey] = useState<string | null>(null) // 'all' or a shift id
   const [exportError, setExportError] = useState('')
+  const [preview, setPreview] = useState<PdfExportResult | null>(null)
 
   const patientShifts = shifts.filter((s) => s.patientIds.includes(patient.id))
   const awaitingCount = patientShifts.filter((s) => s.status === 'submitted' || s.status === 'rejected').length
@@ -1179,23 +1190,23 @@ function PatientReports({
     .sort((a, b) => new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime())
   const newestFirst = [...included].reverse()
 
-  async function runExport(key: string, task: (pdfTools: typeof import('@/lib/pdf/reports')) => Promise<void>) {
+  async function runExport(key: string, task: (pdfTools: typeof import('@/lib/pdf/reports')) => Promise<PdfExportResult>) {
     setBusyKey(key)
     setExportError('')
     try {
       // Loaded on demand so the PDF library only downloads when someone exports
       const pdfTools = await import('@/lib/pdf/reports')
-      await task(pdfTools)
-    } catch {
-      setExportError('Could not create the PDF. Please try again.')
+      setPreview(await task(pdfTools))
+    } catch (err) {
+      setExportError(exportErrorMessage(err))
     } finally {
       setBusyKey(null)
     }
   }
 
   const exportAll = () =>
-    runExport('all', (tools) => (format === 'zip' ? tools.exportReportsZip(patient, included) : tools.exportCombinedReport(patient, included)))
-  const exportOne = (shift: Shift) => runExport(shift.id, (tools) => tools.exportSingleReport(shift, patient))
+    runExport('all', (tools) => (format === 'zip' ? tools.buildReportsZip(patient, included) : tools.buildCombinedReport(patient, included)))
+  const exportOne = (shift: Shift) => runExport(shift.id, (tools) => tools.buildSingleReport(shift, patient))
 
   const count = included.length
   const allLabel =
@@ -1327,7 +1338,87 @@ function PatientReports({
           </div>
         )}
       </section>
+      <PdfPreviewModal result={preview} onClose={() => setPreview(null)} />
     </>
+  )
+}
+
+/* ---------------------------------------------------------------------- */
+/* Preview before download                                                */
+/* ---------------------------------------------------------------------- */
+
+function formatFileSize(bytes: number) {
+  return bytes >= 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
+function PdfPreviewModal({ result, onClose }: { result: PdfExportResult | null; onClose: () => void }) {
+  const [url, setUrl] = useState('')
+
+  useEffect(() => {
+    if (!result) return
+    const objectUrl = URL.createObjectURL(result.blob)
+    setUrl(objectUrl)
+    return () => {
+      URL.revokeObjectURL(objectUrl)
+      setUrl('')
+    }
+  }, [result])
+
+  if (!result || !url) return null
+
+  const linkButton = { flex: 1, minWidth: 150, textDecoration: 'none' } as const
+
+  return (
+    <div className="modal-overlay" role="dialog" aria-modal="true">
+      <div className="modal-card" style={{ maxWidth: 920 }}>
+        <div className="modal-head">
+          <h2>{result.kind === 'zip' ? 'Your ZIP is ready' : 'Preview'}</h2>
+          <button className="icon-button" onClick={onClose} aria-label="Close">
+            ×
+          </button>
+        </div>
+        <div className="modal-body">
+          <p className="lead">
+            {result.filename} · {formatFileSize(result.blob.size)}
+          </p>
+
+          {result.kind === 'pdf' ? (
+            <>
+              <iframe
+                src={url}
+                title="PDF preview"
+                style={{ width: '100%', height: '62vh', minHeight: 360, marginTop: 14, border: '1px solid var(--border)', borderRadius: 12, background: '#fff' }}
+              />
+              <p className="helper-text" style={{ textAlign: 'left' }}>
+                Nothing is saved until you press Download. If the preview doesn&apos;t appear on your phone, use Open in new tab.
+              </p>
+            </>
+          ) : (
+            <div style={{ marginTop: 14, maxHeight: '46vh', overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 12, padding: '4px 14px' }}>
+              {result.files.map((name) => (
+                <div key={name} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 0', borderBottom: '1px solid var(--border)', fontSize: 13 }}>
+                  <FileText size={16} /> {name}
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="review-actions" style={{ marginTop: 18 }}>
+            <button className="secondary-button" onClick={onClose}>
+              Cancel
+            </button>
+            {result.kind === 'pdf' && (
+              <a className="secondary-button" style={linkButton} href={url} target="_blank" rel="noopener noreferrer">
+                Open in new tab
+              </a>
+            )}
+            <a className="primary-button" style={linkButton} href={url} download={result.filename} onClick={() => setTimeout(onClose, 1500)}>
+              Download
+            </a>
+          </div>
+        </div>
+      </div>
+    </div>
   )
 }
 
