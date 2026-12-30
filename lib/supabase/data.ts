@@ -7,6 +7,8 @@ import type {
   EntryKind,
   NotificationItem,
   NurseAccount,
+  ParentException,
+  ParentRelationship,
   Patient,
   Role,
   Shift,
@@ -57,6 +59,7 @@ function dbShiftToShift(row: any): Shift {
     endedAt: row.ended_at ?? undefined,
     workedMinutes: row.worked_minutes ?? undefined,
     submittedAt: row.submitted_at ?? undefined,
+    firstSubmittedAt: row.first_submitted_at ?? undefined,
     entries: (row.entries ?? [])
       .map(dbEntryToEntry)
       .sort((a: Entry, b: Entry) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()),
@@ -66,6 +69,17 @@ function dbShiftToShift(row: any): Shift {
     recommendations: row.recommendations ?? undefined,
     followUp: row.follow_up,
     signature: row.signature ?? undefined,
+    parentSignature: row.parent_signature
+      ? {
+          signerName: row.parent_signer_name ?? '',
+          relationship: row.parent_relationship,
+          drawing: row.parent_signature,
+          signedAt: row.parent_signed_at,
+          signedMinutes: row.parent_signed_minutes,
+        }
+      : undefined,
+    parentException: row.parent_exception ?? undefined,
+    parentExceptionNote: row.parent_exception_note ?? undefined,
     reviewComment: row.review_comment ?? undefined,
     reviewedAt: row.reviewed_at ?? undefined,
     reviewedBy: row.supervisors?.name ?? undefined,
@@ -154,8 +168,10 @@ export async function fetchShifts(nurseId?: string): Promise<Shift[]> {
   let query = supabase
     .from('shifts')
     .select(
-      `id, nurse_id, status, incident, started_at, ended_at, worked_minutes, submitted_at, summary, observations,
+      `id, nurse_id, status, incident, started_at, ended_at, worked_minutes, submitted_at, first_submitted_at, summary, observations,
        recommendations, follow_up, signature, review_comment, reviewed_at,
+       parent_signer_name, parent_relationship, parent_signature, parent_signed_at, parent_signed_minutes,
+       parent_exception, parent_exception_note,
        nurses ( name ),
        supervisors ( name ),
        shift_patients ( patient_id ),
@@ -409,6 +425,83 @@ export async function reopenShift(shiftId: string) {
   if (!data || data.length === 0) {
     throw new Error('This shift can no longer be edited. It may have just been approved.')
   }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Mutations — parent / guardian sign-off                                  */
+/* ---------------------------------------------------------------------- */
+// These only work while the shift is still in progress. Once a shift has been
+// submitted for the first time, the database freezes the parent sign-off for
+// nurses (see 02_parent_signature_enforcement.sql).
+
+// Saves the parent's signature right away (not at submit time), so closing the
+// screen or losing signal doesn't lose it. signedMinutes is the hours the parent
+// was shown and confirmed. The database stamps the real "signed at" time.
+export async function saveParentSignature(
+  shiftId: string,
+  params: { signerName: string; relationship: ParentRelationship; drawing: string; signedMinutes: number }
+) {
+  const supabase = createClient()
+  const { data, error } = await supabase
+    .from('shifts')
+    .update({
+      parent_signer_name: params.signerName,
+      parent_relationship: params.relationship,
+      parent_signature: params.drawing,
+      parent_signed_minutes: params.signedMinutes,
+      parent_signed_at: new Date().toISOString(),
+      parent_exception: null,
+      parent_exception_note: null,
+    })
+    .eq('id', shiftId)
+    .eq('status', 'in_progress')
+    .select('id')
+  if (error) throw error
+  if (!data || data.length === 0) throw new Error('Could not save the signature. Please try again.')
+}
+
+// Used when the nurse changes the hours after the parent signed, so the parent
+// signs again for the new hours.
+export async function clearParentSignOff(shiftId: string) {
+  const supabase = createClient()
+  const { data, error } = await supabase
+    .from('shifts')
+    .update({
+      parent_signer_name: null,
+      parent_relationship: null,
+      parent_signature: null,
+      parent_signed_at: null,
+      parent_signed_minutes: null,
+      parent_exception: null,
+      parent_exception_note: null,
+    })
+    .eq('id', shiftId)
+    .eq('status', 'in_progress')
+    .select('id')
+  if (error) throw error
+  if (!data || data.length === 0) throw new Error('Could not update the shift. Please try again.')
+}
+
+// "The parent couldn't / wouldn't sign": lets the nurse submit, and flags the
+// shift for the supervisor.
+export async function setParentException(shiftId: string, reason: ParentException, note: string) {
+  const supabase = createClient()
+  const { data, error } = await supabase
+    .from('shifts')
+    .update({
+      parent_signer_name: null,
+      parent_relationship: null,
+      parent_signature: null,
+      parent_signed_at: null,
+      parent_signed_minutes: null,
+      parent_exception: reason,
+      parent_exception_note: note.trim() || null,
+    })
+    .eq('id', shiftId)
+    .eq('status', 'in_progress')
+    .select('id')
+  if (error) throw error
+  if (!data || data.length === 0) throw new Error('Could not save the reason. Please try again.')
 }
 
 export async function reviewShift(

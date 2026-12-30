@@ -19,25 +19,35 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import type { Entry, NotificationItem, NurseAccount, Patient, Shift } from '@/lib/types'
-import { initials, newId, nowTime } from '@/lib/storage'
+import type { Entry, NotificationItem, NurseAccount, ParentException, ParentRelationship, Patient, Shift } from '@/lib/types'
+import { formatClockLabel, initials, newId, nowTime } from '@/lib/storage'
 import { CARE_TAGS, ROUTES_OF_ADMINISTRATION, SEIZURE_OBSERVATIONS, TASK_GROUPS, TEMPERATURE_METHODS } from '@/lib/data'
 import { Header, NurseBottomNav } from './Shared'
 import { Activity, Thermometer } from 'lucide-react'
+import { PARENT_EXCEPTION_LABELS, PARENT_RELATIONSHIP_LABELS, SignaturePad } from './Signature'
 
 import {
   addEntry as dbAddEntry,
   fetchShifts,
   markNotificationsRead as dbMarkNotificationsRead,
   reopenShift as dbReopenShift,
+  saveParentSignature as dbSaveParentSignature,
+  setParentException as dbSetParentException,
   startShift as dbStartShift,
   submitShift as dbSubmitShift,
 } from '@/lib/supabase/data'
 
 function formatEntryStamp(entry: Entry) {
   const dateLabel = new Date(entry.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-  const timeLabel = entry.timeframe || entry.time
+  const timeLabel = formatClockLabel(entry.timeframe || entry.time)
   return `${dateLabel} · ${timeLabel}`
+}
+
+// 450 -> "7h 30m", 480 -> "8h", 45 -> "45m"
+function fmtMinutes(total: number) {
+  const h = Math.floor(total / 60)
+  const m = total % 60
+  return h && m ? `${h}h ${m}m` : h ? `${h}h` : `${m}m`
 }
 
 type NurseTab = 'home' | 'patients' | 'history'
@@ -130,6 +140,23 @@ export function NurseApp({
       console.error(err)
       setError('Could not save that entry — check your connection and try again.')
     }
+  }
+
+  // The parent signs on the nurse's device. It is saved to the shift right away so
+  // closing the screen or losing signal doesn't lose it. These throw on failure so
+  // the signing screen can show the error.
+  async function saveParentSignature(params: { signerName: string; relationship: ParentRelationship; drawing: string; signedMinutes: number }) {
+    if (!activeShift) throw new Error('There is no active shift.')
+    await dbSaveParentSignature(activeShift.id, params)
+    await refreshShifts()
+    audit('edited', activeShift.patientIds, nurse.name)
+  }
+
+  async function saveParentException(reason: ParentException, note: string) {
+    if (!activeShift) throw new Error('There is no active shift.')
+    await dbSetParentException(activeShift.id, reason, note)
+    await refreshShifts()
+    audit('edited', activeShift.patientIds, nurse.name)
   }
 
   async function submitShift(payload: { summary: string; observations: string; recommendations: string; followUp: boolean; signature: string; workedMinutes: number }) {
@@ -230,7 +257,15 @@ export function NurseApp({
         <TemperatureModal onSave={(entry) => addEntry(entry)} onClose={() => setModal(null)} />
       )}
       {modal === 'end' && activeShift && (
-        <EndShiftModal shift={activeShift} nurse={nurse} onSubmit={submitShift} onClose={() => setModal(null)} />
+        <EndShiftModal
+          shift={activeShift}
+          nurse={nurse}
+          patientNames={activeShift.patientIds.map((id) => patients.find((p) => p.id === id)?.name).filter(Boolean).join(', ')}
+          onSaveParentSignature={saveParentSignature}
+          onSaveParentException={saveParentException}
+          onSubmit={submitShift}
+          onClose={() => setModal(null)}
+        />
       )}
 
       {confirmEditId && (
@@ -510,7 +545,7 @@ function TimelineItem({ entry }: { entry: Entry }) {
           <p className="muted-meta">
             {entry.route ? `Route: ${entry.route}` : ''}
             {entry.route && entry.administeredAt ? ' · ' : ''}
-            {entry.administeredAt ? `Given at ${entry.administeredAt}` : ''}
+            {entry.administeredAt ? `Given at ${formatClockLabel(entry.administeredAt)}` : ''}
           </p>
         )}
         <p>{entry.detail}</p>
@@ -1071,11 +1106,17 @@ const MAX_WORKED_MINUTES = 8 * 60 // 8-hour cap per shift
 function EndShiftModal({
   shift,
   nurse,
+  patientNames,
+  onSaveParentSignature,
+  onSaveParentException,
   onSubmit,
   onClose,
 }: {
   shift: Shift
   nurse: NurseAccount
+  patientNames: string
+  onSaveParentSignature: (params: { signerName: string; relationship: ParentRelationship; drawing: string; signedMinutes: number }) => Promise<void>
+  onSaveParentException: (reason: ParentException, note: string) => Promise<void>
   onSubmit: (payload: { summary: string; observations: string; recommendations: string; followUp: boolean; signature: string; workedMinutes: number }) => void
   onClose: () => void
 }) {
@@ -1085,7 +1126,8 @@ function EndShiftModal({
   const [followUp, setFollowUp] = useState(!!shift.followUp)
   const [confirmed, setConfirmed] = useState(false)
   const [signature, setSignature] = useState('')
-  const previous = (shift as Shift & { workedMinutes?: number | null }).workedMinutes ?? null
+  const [parentModal, setParentModal] = useState<'sign' | 'reason' | null>(null)
+  const previous = shift.workedMinutes ?? null
   const [hours, setHours] = useState(previous != null ? String(Math.floor(previous / 60)) : '')
   const [minutes, setMinutes] = useState(previous != null ? String(previous % 60) : '')
   const isResubmit = !!shift.reviewComment || !!shift.summary
@@ -1098,6 +1140,15 @@ function EndShiftModal({
   const endsAt = hoursValid ? new Date(startedMs + workedTotal! * 60000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''
   const startedLabel = new Date(shift.startedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 
+  // Parent / guardian sign-off. Required for the first submission only;
+  // corrections that come back from the supervisor never need a new signature.
+  const parentRequired = !shift.firstSubmittedAt
+  const parentSig = shift.parentSignature
+  const parentException = shift.parentException
+  const signedMatchesHours = !!parentSig && hoursValid && parentSig.signedMinutes === workedTotal
+  const hoursChangedSinceSigned = !!parentSig && hoursValid && parentSig.signedMinutes !== workedTotal
+  const parentOk = !parentRequired || signedMatchesHours || (!!parentException && !parentSig)
+
   function changeHours(value: string) {
     setHours(value)
     if (value !== '' && minutes === '') setMinutes('0') // "7 hours" shouldn't need a second tap on 00 min
@@ -1108,6 +1159,7 @@ function EndShiftModal({
     { label: 'At least one entry recorded', met: shift.entries.length > 0 },
     { label: 'Summary of care completed', met: summary.trim().length > 0 },
     { label: 'Hours worked entered', met: hoursValid },
+    { label: 'Parent or guardian signature (or a reason)', met: parentOk },
     { label: 'Follow-up status identified', met: true },
   ]
   const allMet = checklist.every((item) => item.met) && confirmed && signature.trim().toLowerCase() === nurse.name.toLowerCase()
@@ -1188,6 +1240,92 @@ function EndShiftModal({
         </div>
       )}
 
+      {/* ---- Parent / guardian sign-off ---- */}
+      <label className="field-label" style={{ marginTop: 20 }}>Parent or guardian sign-off</label>
+      {!parentRequired ? (
+        <>
+          <p className="helper-text" style={{ textAlign: 'left', marginTop: 0 }}>
+            {parentSig
+              ? `${parentSig.signerName} signed for ${fmtMinutes(parentSig.signedMinutes)} when this shift was first submitted. A correction doesn't need a new signature.`
+              : parentException
+                ? `No parent signature was collected (${PARENT_EXCEPTION_LABELS[parentException].toLowerCase()}). A correction doesn't need a new signature.`
+                : "A correction doesn't need a new parent signature."}
+          </p>
+          {hoursChangedSinceSigned && (
+            <p className="helper-text" style={{ textAlign: 'left' }}>
+              Your hours now differ from what the parent signed ({fmtMinutes(parentSig!.signedMinutes)}). Your supervisor will see a note about this.
+            </p>
+          )}
+        </>
+      ) : (
+        <>
+          {signedMatchesHours && parentSig && (
+            <div className="approved-panel" style={{ marginTop: 0 }}>
+              <CheckCircle2 />
+              <div>
+                <strong>Signed by {parentSig.signerName}</strong>
+                <p>
+                  {PARENT_RELATIONSHIP_LABELS[parentSig.relationship]} · confirmed {fmtMinutes(parentSig.signedMinutes)}
+                </p>
+              </div>
+              <button className="secondary-button" onClick={() => setParentModal('sign')}>
+                Sign again
+              </button>
+            </div>
+          )}
+
+          {hoursChangedSinceSigned && parentSig && (
+            <div className="alert-callout" style={{ marginBottom: 0 }}>
+              <AlertTriangle />
+              <div>
+                <strong>The hours changed after {parentSig.signerName} signed.</strong>
+                <p>
+                  They confirmed {fmtMinutes(parentSig.signedMinutes)} and you now have {fmtMinutes(workedTotal!)}. They need to sign again for the new hours.
+                </p>
+                <button className="secondary-button" style={{ marginTop: 10 }} onClick={() => setParentModal('sign')}>
+                  Hand device to parent to sign again
+                </button>
+              </div>
+            </div>
+          )}
+
+          {!parentSig && parentException && (
+            <div className="alert-callout" style={{ marginBottom: 0 }}>
+              <AlertTriangle />
+              <div>
+                <strong>No parent signature: {PARENT_EXCEPTION_LABELS[parentException].toLowerCase()}.</strong>
+                {shift.parentExceptionNote && <p>{shift.parentExceptionNote}</p>}
+                <p>Your supervisor will see this on the report.</p>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                  <button className="secondary-button" disabled={!hoursValid} onClick={() => setParentModal('sign')}>
+                    Parent can sign now
+                  </button>
+                  <button className="secondary-button" onClick={() => setParentModal('reason')}>
+                    Change reason
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!parentSig && !parentException && (
+            <>
+              <button className="secondary-button wide" style={{ marginTop: 0 }} disabled={!hoursValid} onClick={() => setParentModal('sign')}>
+                Hand device to parent to sign
+              </button>
+              <p className="helper-text" style={{ textAlign: 'left' }}>
+                {hoursValid
+                  ? 'The parent or guardian confirms you were there for the hours above.'
+                  : 'Enter your hours first — the parent confirms them.'}
+              </p>
+              <button type="button" className="text-button" onClick={() => setParentModal('reason')}>
+                Parent or guardian can&apos;t sign right now
+              </button>
+            </>
+          )}
+        </>
+      )}
+
       <div className="checklist-card" style={{ marginTop: 20 }}>
         {checklist.map((item) => (
           <div key={item.label}>
@@ -1235,6 +1373,209 @@ function EndShiftModal({
           ].join(', ')}
         </p>
       )}
+
+      {parentModal === 'sign' && hoursValid && (
+        <ParentSignModal
+          nurseName={nurse.name}
+          patientNames={patientNames}
+          startedAt={shift.startedAt}
+          workedMinutes={workedTotal!}
+          onSave={(params) => onSaveParentSignature({ ...params, signedMinutes: workedTotal! })}
+          onClose={() => setParentModal(null)}
+        />
+      )}
+      {parentModal === 'reason' && (
+        <ParentReasonModal
+          initialReason={parentException}
+          initialNote={shift.parentExceptionNote}
+          onSave={onSaveParentException}
+          onClose={() => setParentModal(null)}
+        />
+      )}
+    </Modal>
+  )
+}
+
+/* ---------------------------------------------------------------------- */
+/* Parent / guardian sign-off screens                                     */
+/* ---------------------------------------------------------------------- */
+
+// Shown full-screen while the nurse hands the device to the parent. It deliberately
+// shows ONLY what the parent is confirming (who, when, how long) — no clinical notes.
+function ParentSignModal({
+  nurseName,
+  patientNames,
+  startedAt,
+  workedMinutes,
+  onSave,
+  onClose,
+}: {
+  nurseName: string
+  patientNames: string
+  startedAt: string
+  workedMinutes: number
+  onSave: (params: { signerName: string; relationship: ParentRelationship; drawing: string }) => Promise<void>
+  onClose: () => void
+}) {
+  const [name, setName] = useState('')
+  const [relationship, setRelationship] = useState<ParentRelationship | ''>('')
+  const [drawing, setDrawing] = useState<string | null>(null)
+  const [agreed, setAgreed] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  const startMs = new Date(startedAt).getTime()
+  const timeOpts: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' }
+  const dateLabel = new Date(startedAt).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
+  const startLabel = new Date(startedAt).toLocaleTimeString('en-US', timeOpts)
+  const endLabel = new Date(startMs + workedMinutes * 60000).toLocaleTimeString('en-US', timeOpts)
+
+  const canSave = name.trim().length >= 2 && !!relationship && !!drawing && agreed && !saving
+
+  async function save() {
+    if (!canSave || !relationship || !drawing) return
+    setSaving(true)
+    setError('')
+    try {
+      await onSave({ signerName: name.trim(), relationship, drawing })
+      onClose()
+    } catch (err) {
+      console.error(err)
+      setError((err as { message?: string })?.message || 'Could not save the signature. Check your connection and try again.')
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title="Parent or guardian sign-off" onClose={onClose}>
+      <p className="lead">Please hand this device to the parent or guardian.</p>
+
+      <section className="id-block" style={{ marginTop: 14 }}>
+        <div>
+          <span className="metric-label">Patient</span>
+          <strong>{patientNames || '—'}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Nurse</span>
+          <strong>{nurseName}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Date</span>
+          <strong>{dateLabel}</strong>
+        </div>
+        <div>
+          <span className="metric-label">Time with the patient</span>
+          <strong>{fmtMinutes(workedMinutes)}</strong>
+          <p>
+            {startLabel} to about {endLabel}
+          </p>
+        </div>
+      </section>
+
+      <label className="checkbox-row" style={{ marginTop: 4 }}>
+        <input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} />
+        I confirm that {nurseName} was present and caring for {patientNames || 'the patient'} for the time shown above.
+      </label>
+
+      <label className="field-label">
+        Your full name
+        <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Parent or guardian name" autoComplete="off" />
+      </label>
+
+      <label className="field-label">You are the patient&apos;s</label>
+      <div className="choice-row">
+        <button type="button" className={relationship === 'parent' ? 'selected' : ''} onClick={() => setRelationship('parent')}>
+          Parent
+        </button>
+        <button type="button" className={relationship === 'guardian' ? 'selected' : ''} onClick={() => setRelationship('guardian')}>
+          Legal guardian
+        </button>
+      </div>
+
+      <label className="field-label">Sign with your finger</label>
+      <SignaturePad onChange={setDrawing} />
+
+      {error && <p className="red-text">{error}</p>}
+
+      <button className="primary-button wide" disabled={!canSave} onClick={save}>
+        <Check /> {saving ? 'Saving…' : 'Sign & hand back'}
+      </button>
+      <p className="helper-text">This confirms the time only. Care notes are not shown on this screen.</p>
+      <button type="button" className="text-button" onClick={onClose} disabled={saving}>
+        Cancel
+      </button>
+    </Modal>
+  )
+}
+
+const REASON_OPTIONS: ParentException[] = ['not_home', 'declined', 'other']
+
+function ParentReasonModal({
+  initialReason,
+  initialNote,
+  onSave,
+  onClose,
+}: {
+  initialReason?: ParentException
+  initialNote?: string
+  onSave: (reason: ParentException, note: string) => Promise<void>
+  onClose: () => void
+}) {
+  const [reason, setReason] = useState<ParentException | ''>(initialReason ?? '')
+  const [note, setNote] = useState(initialNote ?? '')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+
+  const canSave = !!reason && (reason !== 'other' || note.trim().length > 0) && !saving
+
+  async function save() {
+    if (!canSave || !reason) return
+    setSaving(true)
+    setError('')
+    try {
+      await onSave(reason, note)
+      onClose()
+    } catch (err) {
+      console.error(err)
+      setError((err as { message?: string })?.message || 'Could not save the reason. Check your connection and try again.')
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Modal title="Why can't they sign?" onClose={onClose}>
+      <div className="alert-callout">
+        <AlertTriangle />
+        <div>
+          <strong>You can still submit, but your supervisor will see this reason on the report.</strong>
+        </div>
+      </div>
+
+      <div className="task-checklist">
+        {REASON_OPTIONS.map((option) => (
+          <label key={option} className="task-check-row">
+            <input
+              type="radio"
+              name="parent-exception"
+              style={{ width: 18, height: 18, accentColor: 'var(--primary)' }}
+              checked={reason === option}
+              onChange={() => setReason(option)}
+            />
+            <span>{PARENT_EXCEPTION_LABELS[option]}</span>
+          </label>
+        ))}
+      </div>
+
+      <label className="field-label">
+        {reason === 'other' ? 'Please explain (required)' : 'Add a note (optional)'}
+        <textarea className="large-textarea" value={note} onChange={(event) => setNote(event.target.value)} placeholder="e.g. Mother was at work, father asleep after a night shift" />
+      </label>
+
+      {error && <p className="red-text">{error}</p>}
+
+      <button className="primary-button wide" disabled={!canSave} onClick={save}>
+        <Check /> {saving ? 'Saving…' : 'Save reason'}
+      </button>
     </Modal>
   )
 }

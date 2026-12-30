@@ -81,6 +81,26 @@ export type Entry = {
   temperatureMethod?: string
 }
 
+/* ---------------------------------------------------------------------- */
+/* Parent / guardian sign-off                                             */
+/* ---------------------------------------------------------------------- */
+
+export type ParentRelationship = 'parent' | 'guardian'
+
+// Why a shift was submitted without a parent signature.
+export type ParentException = 'not_home' | 'declined' | 'other'
+
+export type ParentSignature = {
+  signerName: string
+  relationship: ParentRelationship
+  // The drawing, stored as a small JSON string: {"w":600,"h":200,"d":"M12 40L..."}
+  drawing: string
+  signedAt: string
+  // The hours the parent confirmed. If this differs from the shift's workedMinutes
+  // (e.g. changed in a later correction), the supervisor sees a flag.
+  signedMinutes: number
+}
+
 export type Shift = {
   id: string
   nurseId: string
@@ -91,6 +111,8 @@ export type Shift = {
   endedAt?: string
   workedMinutes?: number
   submittedAt?: string
+  // Set once, the first time the shift is submitted; never cleared.
+  firstSubmittedAt?: string
   entries: Entry[]
   incident: boolean
   summary?: string
@@ -98,6 +120,9 @@ export type Shift = {
   recommendations?: string
   followUp: boolean
   signature?: string
+  parentSignature?: ParentSignature
+  parentException?: ParentException
+  parentExceptionNote?: string
   reviewComment?: string
   reviewedAt?: string
   reviewedBy?: string

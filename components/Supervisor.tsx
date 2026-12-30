@@ -23,6 +23,7 @@ import type { PdfExportResult } from '@/lib/pdf/reports' // type only: the PDF l
 import { Header, SupervisorBottomNav } from './Shared'
 import { Activity, Thermometer } from 'lucide-react'
 import { ConfirmModal } from './Nurse'
+import { PARENT_EXCEPTION_LABELS, PARENT_RELATIONSHIP_LABELS, SignatureImage, fmtMinutes, getParentFlags } from './Signature'
 import { HoursPanel } from './Hours'
 import {
   addPatient as addPatientMutation,
@@ -54,7 +55,7 @@ function exportErrorMessage(err: unknown) {
 }
 
 type SupervisorTab = 'queue' | 'hours' | 'activity' | 'team' | 'patients'
-type QueueFilter = 'all' | 'incidents' | 'pending'
+type QueueFilter = 'all' | 'incidents' | 'pending' | 'flagged'
 
 export function SupervisorApp({
   supervisorId,
@@ -325,7 +326,7 @@ function ReviewQueue({
   const shifts = patientFilter ? allShifts.filter((s) => s.patientIds.includes(patientFilter)) : allShifts
 
   const list = shifts
-    .filter((shift) => (filter === 'incidents' ? shift.incident : filter === 'pending' ? shift.status === 'submitted' : true))
+    .filter((shift) => (filter === 'incidents' ? shift.incident : filter === 'pending' ? shift.status === 'submitted' : filter === 'flagged' ? getParentFlags(shift).flagged : true))
     .sort((a, b) => {
       if (!!a.incident !== !!b.incident) return a.incident ? -1 : 1
       return new Date(b.submittedAt || b.startedAt).getTime() - new Date(a.submittedAt || a.startedAt).getTime()
@@ -377,6 +378,9 @@ function ReviewQueue({
         <button className={`filter-chip ${filter === 'pending' ? 'active' : ''}`} onClick={() => setFilter('pending')}>
           Pending
         </button>
+        <button className={`filter-chip ${filter === 'flagged' ? 'active' : ''}`} onClick={() => setFilter('flagged')}>
+          Parent sign-off flags
+        </button>
       </div>
 
       {list.length ? (
@@ -388,6 +392,16 @@ function ReviewQueue({
                 <div>
                   <strong>{shift.nurseName}</strong>
                   <p>{shift.patientIds.map((id) => patients.find((p) => p.id === id)?.name).filter(Boolean).join(', ')}</p>
+                  {getParentFlags(shift).exception && (
+                    <div style={{ marginTop: 6 }}>
+                      <span className="status-badge amber">No parent signature</span>
+                    </div>
+                  )}
+                  {getParentFlags(shift).hoursDiffer && (
+                    <div style={{ marginTop: 6 }}>
+                      <span className="status-badge amber">Hours differ from signed</span>
+                    </div>
+                  )}
                 </div>
                   {shift.incident ? (
                   <span className="status-badge critical-flash">⚠ SEIZURE</span>
@@ -427,6 +441,7 @@ function ShiftDetail({
   const [comment, setComment] = useState('')
   const shiftPatients = shift.patientIds.map((id) => patients.find((p) => p.id === id)).filter(Boolean) as Patient[]
   const patientNames = shiftPatients.map((p) => p.name).join(', ')
+  const parentFlags = getParentFlags(shift)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState('')
   const [preview, setPreview] = useState<PdfExportResult | null>(null)
@@ -534,6 +549,48 @@ function ShiftDetail({
             <strong>Nurse flagged this shift as needing follow-up.</strong>
           </div>
         </div>
+      )}
+      {(shift.parentSignature || shift.parentException) && (
+        <section className="section-block">
+          <h3>Parent / guardian sign-off</h3>
+          {shift.parentSignature ? (
+            <div className="id-block" style={{ marginTop: 14, marginBottom: 0 }}>
+              <div
+                style={{ background: '#fff', border: '1px solid var(--border)', borderRadius: 12, padding: '8px 14px', width: 'fit-content', maxWidth: '100%' }}
+              >
+                <SignatureImage drawing={shift.parentSignature.drawing} height={80} />
+              </div>
+              <div>
+                <strong>{shift.parentSignature.signerName}</strong>
+                <p>
+                  {PARENT_RELATIONSHIP_LABELS[shift.parentSignature.relationship] ?? ''} · Signed {new Date(shift.parentSignature.signedAt).toLocaleString()}
+                </p>
+                <p>Confirmed the nurse was present for {fmtMinutes(shift.parentSignature.signedMinutes)}</p>
+              </div>
+            </div>
+          ) : (
+            <div className="alert-callout" style={{ marginTop: 14, marginBottom: 0 }}>
+              <AlertTriangle />
+              <div>
+                <strong>
+                  No parent signature{shift.parentException ? `: ${PARENT_EXCEPTION_LABELS[shift.parentException].toLowerCase()}` : ''}.
+                </strong>
+                {shift.parentExceptionNote && <p>{shift.parentExceptionNote}</p>}
+              </div>
+            </div>
+          )}
+          {parentFlags.hoursDiffer && shift.parentSignature && (
+            <div className="alert-callout" style={{ marginTop: 12, marginBottom: 0 }}>
+              <AlertTriangle />
+              <div>
+                <strong>Hours changed after the parent signed.</strong>
+                <p>
+                  They confirmed {fmtMinutes(shift.parentSignature.signedMinutes)}, but this report now says {fmtMinutes(shift.workedMinutes ?? 0)}.
+                </p>
+              </div>
+            </div>
+          )}
+        </section>
       )}
       {shift.signature && (
         <section className="section-block">

@@ -28,6 +28,7 @@ import {
 import JSZip from 'jszip'
 import type { Entry, Patient, Shift } from '@/lib/types'
 import { formatClockLabel, initials } from '@/lib/storage'
+import { PARENT_EXCEPTION_LABELS, PARENT_RELATIONSHIP_LABELS, fmtMinutes, getParentFlags, parseDrawing } from '@/components/Signature'
 
 export const CLINIC_NAME = 'Golden Serenity Home Care'
 const CLINIC_LOGO = '/android-chrome-192x192.png'
@@ -237,6 +238,16 @@ const s = StyleSheet.create({
   tags: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 8 },
   tag: { fontFamily: 'Helvetica-Bold', fontSize: 8, lineHeight: 1.2, color: PRIMARY, backgroundColor: TEAL_SOFT, borderWidth: 1, borderColor: PRIMARY, borderStyle: 'solid', borderRadius: 10, paddingHorizontal: 9, paddingVertical: 4, marginRight: 6, marginBottom: 5 },
   noEntries: { fontSize: 10, lineHeight: 1.4, color: MUTED },
+
+  // parent / guardian sign-off
+  sigCard: { borderWidth: 1, borderColor: BORDER, borderStyle: 'solid', borderRadius: 10, padding: 14 },
+  sigLine: { borderTopWidth: 1, borderTopColor: BORDER, borderTopStyle: 'solid', marginTop: 4, marginBottom: 7 },
+  sigName: { fontFamily: 'Helvetica-Bold', fontSize: 11, lineHeight: 1.3, color: NAVY },
+  sigMeta: { fontSize: 8.5, lineHeight: 1.4, color: MUTED, marginTop: 2 },
+  sigNote: { fontSize: 8.5, lineHeight: 1.4, color: AMBER, marginTop: 8 },
+  exceptionBox: { backgroundColor: AMBER_SOFT, borderWidth: 1, borderColor: '#ecd9a8', borderStyle: 'solid', borderRadius: 10, padding: 12 },
+  exceptionTitle: { fontFamily: 'Helvetica-Bold', fontSize: 10, lineHeight: 1.4, color: AMBER },
+  exceptionText: { fontSize: 9, lineHeight: 1.4, color: NAVY, marginTop: 3 },
 })
 
 /* ---------------------------------------------------------------------- */
@@ -389,6 +400,51 @@ function TextSection({ title, text }: { title: string; text?: string }) {
   )
 }
 
+/** Parent / guardian sign-off. Printed ABOVE the nurse's signature. Nothing is printed for shifts from before this feature. */
+function ParentSignOff({ shift }: { shift: Shift }) {
+  const sig = shift.parentSignature
+  const { exception, hoursDiffer } = getParentFlags(shift)
+  if (!sig && !exception) return null
+
+  const drawing = sig ? parseDrawing(sig.drawing) : null
+
+  return (
+    <View wrap={false}>
+      <Text style={s.h3} minPresenceAhead={40}>
+        Parent / guardian sign-off
+      </Text>
+      {sig ? (
+        <View style={s.sigCard}>
+          {drawing ? (
+            <Svg width={180} height={Math.round((180 * drawing.h) / drawing.w)} viewBox={`0 0 ${drawing.w} ${drawing.h}`}>
+              <Path d={drawing.d} stroke={NAVY} strokeWidth={3} fill="none" strokeLinecap="round" strokeLinejoin="round" />
+            </Svg>
+          ) : null}
+          <View style={s.sigLine} />
+          <Text style={s.sigName}>{pdfSafe(sig.signerName)}</Text>
+          <Text style={s.sigMeta}>
+            {PARENT_RELATIONSHIP_LABELS[sig.relationship] ?? ''} · Signed {formatDateTime(sig.signedAt)}
+          </Text>
+          <Text style={s.sigMeta}>Confirmed the nurse was present for {fmtMinutes(sig.signedMinutes)}</Text>
+          {hoursDiffer && shift.workedMinutes != null ? (
+            <Text style={s.sigNote}>
+              Note: the hours on this report were later changed to {fmtMinutes(shift.workedMinutes)} (the parent signed for {fmtMinutes(sig.signedMinutes)}).
+            </Text>
+          ) : null}
+        </View>
+      ) : exception ? (
+        <View style={s.exceptionBox}>
+          <Text style={s.exceptionTitle}>Parent or guardian signature not collected</Text>
+          <Text style={s.exceptionText}>
+            Reason: {PARENT_EXCEPTION_LABELS[exception]}
+            {shift.parentExceptionNote ? ` - ${pdfSafe(shift.parentExceptionNote)}` : ''}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  )
+}
+
 /** One complete shift report, matching the original template. */
 function ShiftSection({ shift, patient }: { shift: Shift; patient: Patient }) {
   const diagnosisText = patient.diagnoses?.length
@@ -463,6 +519,8 @@ function ShiftSection({ shift, patient }: { shift: Shift; patient: Patient }) {
           <Text style={s.followUpText}>Nurse flagged this shift as needing follow-up.</Text>
         </View>
       ) : null}
+
+      <ParentSignOff shift={shift} />
 
       <TextSection title="Signed by" text={shift.signature} />
 
